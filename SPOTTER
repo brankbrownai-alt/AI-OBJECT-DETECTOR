@@ -1,0 +1,107 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Spotter</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#0f1b2d;--y:#ffd400;--w:#fff;--r:#ff5a4f}
+*{box-sizing:border-box;margin:0}html,body{height:100%}
+body{background:var(--ink);color:var(--w);font-family:'Bricolage Grotesque',system-ui,sans-serif;display:flex;flex-direction:column}
+#view{flex:1;position:relative;min-height:0;background:#000}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#status{position:absolute;left:12px;right:12px;top:calc(12px + env(safe-area-inset-top));background:var(--y);color:var(--ink);padding:10px 14px;border-radius:8px;font-weight:800;font-size:18px}
+#panel{background:var(--y);color:var(--ink);padding:12px 12px calc(12px + env(safe-area-inset-bottom));max-height:42%;overflow:auto}
+.row{display:flex;gap:8px;margin-bottom:8px}
+button,input{font:inherit;font-weight:800;border:2px solid var(--ink);border-radius:8px;padding:12px;background:transparent;color:var(--ink)}
+button{flex:1}input{flex:1;min-width:0;background:var(--w)}
+button.on{background:var(--ink);color:var(--y)}
+#teach{background:var(--r);touch-action:none;user-select:none;-webkit-user-select:none}
+li{display:flex;justify-content:space-between;align-items:center;border-top:2px solid var(--ink);padding:6px 0;list-style:none;font-weight:800}
+li button{flex:0;padding:4px 10px}ul{padding:0}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="view"><video id="v" autoplay playsinline muted></video><canvas id="c"></canvas><div id="status">Loading AI models…</div></div>
+<div id="panel">
+<div class="row"><button id="mScan" class="on">Scan</button><button id="mTeach">Teach</button><button id="flip">Flip camera</button><button id="talk">Voice off</button></div>
+<div id="tbox" hidden>
+<div class="row"><input id="name" placeholder="Object name, e.g. multimeter"><button id="teach">Hold to learn</button></div>
+<p>Fill the dashed square and move around the object. Get 20+ samples. Also teach one called “nothing” using your empty table.</p>
+<ul id="list"></ul></div></div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),v=$('v'),c=$('c'),g=c.getContext('2d');
+const crop=document.createElement('canvas');crop.width=crop.height=224;
+let det,net,mode='scan',holding=false,voice=false,facing='environment',stream,said='',db={};
+try{db=JSON.parse(localStorage.spotter||'{}')}catch(e){}
+const say=t=>$('status').textContent=t;
+function save(){try{localStorage.spotter=JSON.stringify(db)}catch(e){say('Storage full. Delete an object.')}}
+async function cam(){
+ stream&&stream.getTracks().forEach(t=>t.stop());
+ stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280}}});
+ v.srcObject=stream;await v.play();
+}
+function list(){
+ $('list').innerHTML='';
+ for(const n in db){const li=document.createElement('li'),b=document.createElement('button');
+  li.textContent=n+' ('+db[n].length+' samples)';b.textContent='Delete';
+  b.onclick=()=>{delete db[n];save();list()};li.append(b);$('list').append(li)}
+}
+function square(){
+ const s=Math.min(c.width,c.height)*.65,x=(c.width-s)/2,y=(c.height-s)/2;
+ crop.getContext('2d').drawImage(v,x,y,s,s,0,0,224,224);return[x,y,s];
+}
+function embed(){
+ return tf.tidy(()=>{const e=net.infer(crop,true);return Array.from(e.div(e.norm()).dataSync())});
+}
+function match(e){
+ let best='',score=0;
+ for(const n in db){
+  const top=db[n].map(s=>s.reduce((a,x,i)=>a+x*e[i],0)).sort((a,b)=>b-a).slice(0,3);
+  const m=top.reduce((a,b)=>a+b,0)/top.length;
+  if(m>score){score=m;best=n}
+ }
+ return score>.72&&best!=='nothing'?[best,score]:null;
+}
+function box(x,y,w,h,text,col){
+ const f=Math.max(18,c.width/30);g.lineWidth=f/5;g.strokeStyle=col;g.strokeRect(x,y,w,h);
+ if(!text)return;g.font='800 '+f+'px sans-serif';
+ const top=Math.max(0,y-f*1.4);g.fillStyle=col;g.fillRect(x,top,g.measureText(text).width+f*.6,f*1.4);
+ g.fillStyle='#0f1b2d';g.fillText(text,x+f*.3,top+f);
+}
+async function loop(){
+ try{if(v.videoWidth){
+  if(c.width!==v.videoWidth||c.height!==v.videoHeight){c.width=v.videoWidth;c.height=v.videoHeight}
+  const [x,y,s]=square();let found=[];
+  if(mode==='teach'){
+   const n=$('name').value.trim();
+   if(holding&&n){db[n]=db[n]||[];if(db[n].length<40){db[n].push(embed().map(a=>Math.round(a*1000)/1000))}
+    say(n+': '+db[n].length+' samples'+(db[n].length>=40?' (full)':''))}
+   g.clearRect(0,0,c.width,c.height);g.setLineDash([20,14]);box(x,y,s,s,'','#ff5a4f');g.setLineDash([]);
+  }else{
+   const objs=await det.detect(v,20,.5);
+   const mine=Object.keys(db).length?match(embed()):null;
+   g.clearRect(0,0,c.width,c.height);
+   for(const o of objs){box(...o.bbox,o.class+' '+Math.round(o.score*100)+'%','#ffd400');found.push(o.class)}
+   if(mine){box(x,y,s,s,mine[0]+' (learned)','#ff5a4f');found.unshift(mine[0])}
+   const t=[...new Set(found)].join(', ');
+   say(t?'I see: '+t:'Point at an object');
+   if(voice&&found[0]&&found[0]!==said&&!speechSynthesis.speaking){said=found[0];speechSynthesis.speak(new SpeechSynthesisUtterance(said))}
+  }
+ }}catch(e){say('Error: '+e.message)}
+ setTimeout(loop,holding?250:80);
+}
+function setMode(m){mode=m;$('tbox').hidden=m!=='teach';$('mScan').className=m==='scan'?'on':'';$('mTeach').className=m==='teach'?'on':'';if(m==='teach')say('Type a name, then hold the red button');list()}
+$('mScan').onclick=()=>setMode('scan');$('mTeach').onclick=()=>setMode('teach');
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';cam().catch(e=>say('Camera error: '+e.message))};
+$('talk').onclick=()=>{voice=!voice;said='';$('talk').textContent=voice?'Voice on':'Voice off';$('talk').className=voice?'on':''};
+const t=$('teach');
+t.onpointerdown=e=>{if(!$('name').value.trim())return say('Type the object name first');t.setPointerCapture(e.pointerId);holding=true};
+t.onpointerup=t.onpointercancel=()=>{if(holding){holding=false;save();list()}};
+t.oncontextmenu=e=>e.preventDefault();
+(async()=>{
+ try{await cam()}catch(e){return say('Camera blocked. Open this page from an https link and allow camera.')}
+ try{[det,net]=await Promise.all([cocoSsd.load({base:'mobilenet_v2'}),mobilenet.load({version:2,alpha:1})])}
+ catch(e){return say('Models failed to load. Check internet and refresh.')}
+ list();loop();
+})();
+</script></body></html>
